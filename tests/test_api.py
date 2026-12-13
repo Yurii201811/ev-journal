@@ -1,8 +1,10 @@
 import json
 import sqlite3
+import threading
 import time
 from zoneinfo import ZoneInfo
 
+import pytest
 from conftest import SPEC, TOKEN, CheckedClient
 from week import PLACES, ms, week
 
@@ -17,6 +19,56 @@ LAKE = {"name": "Test Lake", "lat": 0.7, "lon": -0.2, "kind": "other", "aliases"
 def test_openapi_file_is_up_to_date():
     # Regenerate with: python -m ev_journal.api > docs/openapi.json
     assert SPEC == json.loads(json.dumps(openapi()))
+
+
+def _db_dependency(app):
+    pending = [app.router]
+    seen = set()
+    while pending:
+        obj = pending.pop()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        dependant = getattr(obj, "dependant", None)
+        if dependant is not None:
+            for dep in dependant.dependencies:
+                if getattr(getattr(dep, "call", None), "__name__", "") == "db":
+                    return dep.call
+        for name in ("routes", "original_router"):
+            child = getattr(obj, name, None)
+            if isinstance(child, list):
+                pending.extend(child)
+            elif child is not None:
+                pending.append(child)
+    raise AssertionError("db dependency is missing")
+
+
+def test_db_closes_from_another_thread(data_dir):
+    # FastAPI can run a sync dependency's setup and teardown on different threads.
+    app = create_app(places.store_path(data_dir), TOKEN, UTC)
+    db = _db_dependency(app)
+    opened = threading.get_ident()
+    gen = db()
+    conn = next(gen)
+    errors = []
+    closed_by = []
+
+    def close():
+        closed_by.append(threading.get_ident())
+        try:
+            next(gen)
+        except StopIteration:
+            return
+        except sqlite3.ProgrammingError as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=close)
+    worker.start()
+    worker.join()
+    assert closed_by and closed_by[0] != opened
+    assert errors == []
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
 
 
 def test_without_token_is_refused(client, data_dir):

@@ -695,7 +695,9 @@ def create_app(
     tyre_rules = tyre_rules or tyres.Rules()
 
     def db():
-        conn = sqlite3.connect(db_path, isolation_level=None)
+        # FastAPI runs this dependency's setup and teardown on thread-pool
+        # threads, and those can differ. One request holds the connection.
+        conn = sqlite3.connect(db_path, isolation_level=None, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
